@@ -163,7 +163,12 @@ func TestInternalProviderConcurrencyAndLifecycle(t *testing.T) {
 func TestPolarAndLemonSqueezyAdapters(t *testing.T) {
 	t.Parallel()
 
+	var polarMu sync.Mutex
+	polarVersions := map[string][]string{}
 	polarSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		polarMu.Lock()
+		polarVersions[r.URL.Path] = append(polarVersions[r.URL.Path], r.Header.Get("Polar-Version"))
+		polarMu.Unlock()
 		switch r.URL.Path {
 		case "/v1/customer-portal/license-keys/activate":
 			var body map[string]any
@@ -234,6 +239,27 @@ func TestPolarAndLemonSqueezyAdapters(t *testing.T) {
 	if err != nil || !pd.Valid {
 		t.Fatalf("Polar deactivate failed: %+v err=%v", pd, err)
 	}
+
+	polarMu.Lock()
+	for _, path := range []string{
+		"/v1/customer-portal/license-keys/activate",
+		"/v1/customer-portal/license-keys/validate",
+		"/v1/customer-portal/license-keys/deactivate",
+		"/v1/products",
+	} {
+		got := polarVersions[path]
+		if len(got) == 0 {
+			polarMu.Unlock()
+			t.Fatalf("expected Polar request to %s, got none", path)
+		}
+		for i, v := range got {
+			if v != "2026-10" {
+				polarMu.Unlock()
+				t.Fatalf("Polar %s request %d Polar-Version = %q, want %q", path, i, v, "2026-10")
+			}
+		}
+	}
+	polarMu.Unlock()
 
 	// LemonSqueezy activate -> validate -> deactivate
 	la, err := eng.Activate(context.Background(), licensing.ProviderLemonSqueezy, licensing.ActivateRequest{LicenseKey: "LS-KEY", DeviceName: "Mac"})
@@ -533,5 +559,132 @@ func TestLaravelPackageIntegration(t *testing.T) {
 	app.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://localhost/activate", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"valid":true`) {
 		t.Fatalf("unexpected Laravel activate response: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPolarProviderAPIVersionOverride(t *testing.T) {
+	t.Parallel()
+
+	if licensing.DefaultPolarAPIVersion != "2026-10" {
+		t.Fatalf("DefaultPolarAPIVersion = %q, want %q", licensing.DefaultPolarAPIVersion, "2026-10")
+	}
+
+	var mu sync.Mutex
+	seen := map[string][]string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen[r.URL.Path] = append(seen[r.URL.Path], r.Header.Get("Polar-Version"))
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/v1/customer-portal/license-keys/activate":
+			_, _ = w.Write([]byte(`{"id":"pact_2","license_key":{"benefit_id":"ben_ok","status":"granted","limit_activations":2}}`))
+		case "/v1/customer-portal/license-keys/validate":
+			_, _ = w.Write([]byte(`{"status":"granted","benefit_id":"ben_ok","limit_activations":2}`))
+		case "/v1/customer-portal/license-keys/deactivate":
+			w.WriteHeader(http.StatusNoContent)
+		case "/v1/products":
+			_, _ = w.Write([]byte(`{"items":[{"id":"prod_ok"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Custom APIVersion override is sent on activate, validate, deactivate, and checkBenefitAllowed (/v1/products).
+	custom := licensing.NewPolarProvider(licensing.PolarProviderConfig{
+		BaseURL:           srv.URL,
+		APIVersion:        " 2027-01 ",
+		AccessToken:       "polar_tok",
+		OrganizationID:    "org_1",
+		AllowedProductIDs: []string{"prod_ok"},
+		HTTPClient:        srv.Client(),
+	})
+	if res, err := custom.Activate(context.Background(), licensing.ActivateRequest{LicenseKey: "K1", DeviceName: "Mac"}); err != nil || !res.Valid {
+		t.Fatalf("custom Activate = (%+v, %v)", res, err)
+	}
+	if res, err := custom.Validate(context.Background(), licensing.ValidateRequest{LicenseKey: "K1", ActivationID: "pact_2"}); err != nil || !res.Valid {
+		t.Fatalf("custom Validate = (%+v, %v)", res, err)
+	}
+	if res, err := custom.Deactivate(context.Background(), licensing.DeactivateRequest{LicenseKey: "K1", ActivationID: "pact_2"}); err != nil || !res.Valid {
+		t.Fatalf("custom Deactivate = (%+v, %v)", res, err)
+	}
+
+	mu.Lock()
+	for _, path := range []string{
+		"/v1/customer-portal/license-keys/activate",
+		"/v1/customer-portal/license-keys/validate",
+		"/v1/customer-portal/license-keys/deactivate",
+		"/v1/products",
+	} {
+		got := seen[path]
+		if len(got) == 0 {
+			mu.Unlock()
+			t.Fatalf("custom: expected request to %s", path)
+		}
+		for _, v := range got {
+			if v != "2027-01" {
+				mu.Unlock()
+				t.Fatalf("custom %s Polar-Version = %q, want %q", path, v, "2027-01")
+			}
+		}
+	}
+	seen = map[string][]string{}
+	mu.Unlock()
+
+	// 2. Whitespace-only APIVersion falls back to DefaultPolarAPIVersion ("2026-10").
+	fallback := licensing.NewPolarProvider(licensing.PolarProviderConfig{
+		BaseURL:           srv.URL,
+		APIVersion:        "   ",
+		AccessToken:       "polar_tok",
+		OrganizationID:    "org_1",
+		AllowedProductIDs: []string{"prod_ok"},
+		HTTPClient:        srv.Client(),
+	})
+	if res, err := fallback.Validate(context.Background(), licensing.ValidateRequest{LicenseKey: "K1"}); err != nil || !res.Valid {
+		t.Fatalf("fallback Validate = (%+v, %v)", res, err)
+	}
+	mu.Lock()
+	for _, path := range []string{"/v1/customer-portal/license-keys/validate", "/v1/products"} {
+		if got := seen[path]; len(got) != 1 || got[0] != "2026-10" {
+			mu.Unlock()
+			t.Fatalf("fallback %s Polar-Version = %v, want [2026-10]", path, got)
+		}
+	}
+	mu.Unlock()
+
+	// 3. Package.Register reads POLAR_API_VERSION from env and defaults to DefaultPolarAPIVersion.
+	for _, tc := range []struct {
+		name string
+		val  string
+		want string
+	}{
+		{name: "default", val: "", want: "2026-10"},
+		{name: "override", val: "2027-01", want: "2027-01"},
+	} {
+		envMap := map[string]string{
+			"APP_ENV":               "testing",
+			"APP_KEY":               "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"SESSION_DRIVER":        "memory",
+			"CACHE_STORE":           "memory",
+			"POLAR_ORGANIZATION_ID": "org_1",
+		}
+		if tc.val != "" {
+			envMap["POLAR_API_VERSION"] = tc.val
+		}
+		env := config.NewEnv(envMap)
+		pkg := licensing.New()
+		app, err := laravel.New(laravel.Options{
+			Env:      env,
+			Config:   config.FromEnv(env),
+			Packages: []laravel.Package{pkg},
+		})
+		if err != nil {
+			t.Fatalf("%s laravel.New: %v", tc.name, err)
+		}
+		if pkg.Config().Polar == nil || pkg.Config().Polar.APIVersion != tc.want {
+			app.Close()
+			t.Fatalf("%s Polar.APIVersion = %+v, want %q", tc.name, pkg.Config().Polar, tc.want)
+		}
+		app.Close()
 	}
 }

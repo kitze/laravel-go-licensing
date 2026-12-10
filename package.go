@@ -41,6 +41,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	if orgID := strings.TrimSpace(env.String("POLAR_ORGANIZATION_ID", "")); orgID != "" {
 		cfg.Polar = &PolarProviderConfig{
 			BaseURL:        env.String("POLAR_API_BASE_URL", ""),
+			APIVersion:     env.String("POLAR_API_VERSION", DefaultPolarAPIVersion),
 			AccessToken:    env.String("POLAR_ACCESS_TOKEN", ""),
 			OrganizationID: orgID,
 		}

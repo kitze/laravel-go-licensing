@@ -520,9 +520,13 @@ func (p *InternalProvider) Deactivate(ctx context.Context, req DeactivateRequest
 
 // --- POLAR Provider Adapter ---
 
+// DefaultPolarAPIVersion is the default Polar-Version API header sent by PolarProvider.
+const DefaultPolarAPIVersion = "2026-10"
+
 // PolarProviderConfig configures PolarProvider.
 type PolarProviderConfig struct {
 	BaseURL           string // defaults to https://api.polar.sh
+	APIVersion        string // defaults to DefaultPolarAPIVersion ("2026-10")
 	AccessToken       string
 	OrganizationID    string
 	AllowedBenefitIDs []string
@@ -542,11 +546,22 @@ func NewPolarProvider(cfg PolarProviderConfig) *PolarProvider {
 		cfg.BaseURL = "https://api.polar.sh"
 	}
 	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	cfg.APIVersion = strings.TrimSpace(cfg.APIVersion)
+	if cfg.APIVersion == "" {
+		cfg.APIVersion = DefaultPolarAPIVersion
+	}
 	hc := cfg.HTTPClient
 	if hc == nil {
 		hc = &http.Client{Timeout: 12 * time.Second}
 	}
 	return &PolarProvider{cfg: cfg, httpClient: hc}
+}
+
+func (p *PolarProvider) apiVersion() string {
+	if v := strings.TrimSpace(p.cfg.APIVersion); v != "" {
+		return v
+	}
+	return DefaultPolarAPIVersion
 }
 
 func (p *PolarProvider) Kind() ProviderKind { return ProviderPolar }
@@ -562,6 +577,7 @@ func (p *PolarProvider) postPolar(ctx context.Context, path string, body any, ds
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Polar-Version", p.apiVersion())
 	if tok := strings.TrimSpace(p.cfg.AccessToken); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
@@ -600,6 +616,8 @@ func (p *PolarProvider) checkBenefitAllowed(ctx context.Context, benefitID strin
 	if err != nil {
 		return false, "", err
 	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Polar-Version", p.apiVersion())
 	if tok := strings.TrimSpace(p.cfg.AccessToken); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
