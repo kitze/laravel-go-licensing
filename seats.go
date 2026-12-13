@@ -30,13 +30,19 @@ type SeatDetails struct {
 // Each non-owner member and pending invite reserves 1 seat. When the owner has
 // at least one active device, the owner also reserves 1 seat. The owner may
 // activate up to MaxActivationsPerUser devices as long as a seat remains for
-// the owner (Seats - (InvitesCount + MemberCount) > 0).
+// the owner (Seats - (InvitesCount + MemberCount) > 0). ActivatedAllMachines
+// reports whether aggregate active devices have reached total machine capacity
+// (Seats * MaxActivationsPerUser), counting owner devices at most once.
 func CalculateSeatDetails(in SeatInput) SeatDetails {
 	maxPerUser := in.MaxActivationsPerUser
 	if maxPerUser <= 0 {
 		maxPerUser = DefaultMaxActivationsPerUser
 	}
 	totalActivated := in.TotalMemberActivations + in.LicenseActivations
+	if in.OwnerActivations > totalActivated {
+		totalActivated = in.OwnerActivations
+	}
+	maxMachines := max(0, in.Seats) * maxPerUser
 	seatsByOthers := in.InvitesCount + in.MemberCount
 	ownerReserved := 0
 	if in.OwnerActivations > 0 {
@@ -53,7 +59,7 @@ func CalculateSeatDetails(in SeatInput) SeatDetails {
 	}
 	seatsLeft := in.Seats - totalReserved
 	return SeatDetails{
-		ActivatedAllMachines:    totalActivated >= in.Seats,
+		ActivatedAllMachines:    totalActivated >= maxMachines,
 		ActivationsLeftForOwner: actsLeftForOwner,
 		CanOwnerActivate:        actsLeftForOwner > 0,
 		HasSeatsLeft:            seatsLeft > 0,

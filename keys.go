@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -116,11 +117,19 @@ func NormalizeFingerprint(raw string) string {
 	return trimmed
 }
 
-// CleanDeviceField trims and truncates a device metadata field to MaxDeviceFieldLength.
+// CleanDeviceField trims, ensures valid UTF-8, and truncates a device metadata field
+// to at most MaxDeviceFieldLength bytes without splitting multi-byte UTF-8 runes.
 func CleanDeviceField(raw string) string {
 	trimmed := strings.TrimSpace(raw)
+	if !utf8.ValidString(trimmed) {
+		trimmed = strings.ToValidUTF8(trimmed, "")
+	}
 	if len(trimmed) > MaxDeviceFieldLength {
-		trimmed = trimmed[:MaxDeviceFieldLength]
+		end := MaxDeviceFieldLength
+		for end > 0 && !utf8.RuneStart(trimmed[end]) {
+			end--
+		}
+		trimmed = trimmed[:end]
 	}
 	return trimmed
 }

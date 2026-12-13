@@ -76,6 +76,9 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		portal = NewPortalManager(cfg.PortalConfig)
 	}
 
+	cfg.Engine = eng
+	cfg.Portal = portal
+
 	p.cfg = cfg
 	p.engine = eng
 	p.portal = portal

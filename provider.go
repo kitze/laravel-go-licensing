@@ -47,6 +47,7 @@ const (
 	CodeSelfDeactivationDisabled = "SELF_DEACTIVATION_DISABLED"
 	CodeProductNotAllowed        = "PRODUCT_NOT_ALLOWED"
 	CodeBenefitNotAllowed        = "BENEFIT_NOT_ALLOWED"
+	CodeInvalidRequest           = "INVALID_REQUEST"
 	CodeProviderUnavailable      = "PROVIDER_UNAVAILABLE"
 )
 
@@ -222,23 +223,170 @@ type InternalStore interface {
 	DeactivateActivation(ctx context.Context, licenseID, activationID string, now time.Time) (bool, error)
 }
 
+// DefaultMaxInactiveHistory is the default number of deactivated device records retained per
+// license in MemoryInternalStore to support activation-ID reuse without unbounded memory growth.
+const DefaultMaxInactiveHistory = 64
+
+type licenseActivationIndex struct {
+	active        map[string]*InternalActivation // deviceID -> active activation
+	activeByID    map[string]*InternalActivation // activationID -> active activation
+	inactive      map[string]*InternalActivation // deviceID -> latest inactive activation
+	inactiveOrder []string                       // FIFO deviceIDs for bounded inactive eviction
+}
+
 // MemoryInternalStore is a thread-safe in-memory InternalStore suitable for tests
 // and single-node deployments.
 type MemoryInternalStore struct {
-	mu              sync.Mutex
-	licenses        map[string]InternalLicense // key: appID + "\x00" + normalizedKey
-	licenseKeysByID map[string]string          // license ID -> composite key
-	activations     map[string][]InternalActivation
-	nextID          int64
+	mu                 sync.Mutex
+	licenses           map[string]InternalLicense         // key: appID + "\x00" + normalizedKey
+	licenseKeysByID    map[string]string                  // license ID -> composite key
+	activations        map[string]*licenseActivationIndex // license ID -> active/inactive indexes
+	activationByID     map[string]*InternalActivation     // activation ID -> activation record
+	nextID             int64
+	maxInactiveHistory int
+	maxInactiveSet     bool
 }
 
 // NewMemoryInternalStore creates an empty in-memory InternalStore.
 func NewMemoryInternalStore() *MemoryInternalStore {
 	return &MemoryInternalStore{
-		licenses:        make(map[string]InternalLicense),
-		licenseKeysByID: make(map[string]string),
-		activations:     make(map[string][]InternalActivation),
+		licenses:           make(map[string]InternalLicense),
+		licenseKeysByID:    make(map[string]string),
+		activations:        make(map[string]*licenseActivationIndex),
+		activationByID:     make(map[string]*InternalActivation),
+		maxInactiveHistory: DefaultMaxInactiveHistory,
+		maxInactiveSet:     true,
 	}
+}
+
+func (s *MemoryInternalStore) ensureInitLocked() {
+	if s.licenses == nil {
+		s.licenses = make(map[string]InternalLicense)
+	}
+	if s.licenseKeysByID == nil {
+		s.licenseKeysByID = make(map[string]string)
+		for key, existing := range s.licenses {
+			s.licenseKeysByID[existing.ID] = key
+		}
+	}
+	if s.activations == nil {
+		s.activations = make(map[string]*licenseActivationIndex)
+	}
+	if s.activationByID == nil {
+		s.activationByID = make(map[string]*InternalActivation)
+	}
+	if !s.maxInactiveSet {
+		s.maxInactiveHistory = DefaultMaxInactiveHistory
+		s.maxInactiveSet = true
+	}
+}
+
+func (s *MemoryInternalStore) getOrCreateIndexLocked(licenseID string) *licenseActivationIndex {
+	idx, ok := s.activations[licenseID]
+	if !ok {
+		idx = &licenseActivationIndex{
+			active:     make(map[string]*InternalActivation),
+			activeByID: make(map[string]*InternalActivation),
+			inactive:   make(map[string]*InternalActivation),
+		}
+		s.activations[licenseID] = idx
+	}
+	return idx
+}
+
+func (s *MemoryInternalStore) evictExcessInactiveLocked(idx *licenseActivationIndex) {
+	limit := s.maxInactiveHistory
+	if limit <= 0 {
+		for devID, rec := range idx.inactive {
+			delete(s.activationByID, rec.ID)
+			delete(idx.inactive, devID)
+		}
+		idx.inactiveOrder = nil
+		return
+	}
+	for len(idx.inactive) > limit && len(idx.inactiveOrder) > 0 {
+		devID := idx.inactiveOrder[0]
+		idx.inactiveOrder = idx.inactiveOrder[1:]
+		if rec, ok := idx.inactive[devID]; ok {
+			delete(idx.inactive, devID)
+			delete(s.activationByID, rec.ID)
+		}
+	}
+	if len(idx.inactiveOrder) > 2*limit && len(idx.inactiveOrder) > 64 {
+		s.compactInactiveOrderLocked(idx)
+	}
+}
+
+func (s *MemoryInternalStore) compactInactiveOrderLocked(idx *licenseActivationIndex) {
+	if len(idx.inactive) == 0 {
+		idx.inactiveOrder = nil
+		return
+	}
+	seen := make(map[string]struct{}, len(idx.inactive))
+	compacted := make([]string, 0, len(idx.inactive))
+	for i := len(idx.inactiveOrder) - 1; i >= 0; i-- {
+		devID := idx.inactiveOrder[i]
+		if _, alive := idx.inactive[devID]; !alive {
+			continue
+		}
+		if _, dup := seen[devID]; dup {
+			continue
+		}
+		seen[devID] = struct{}{}
+		compacted = append(compacted, devID)
+	}
+	slices.Reverse(compacted)
+	idx.inactiveOrder = compacted
+}
+
+// SetMaxInactiveHistory sets the maximum number of deactivated historical device records retained
+// per license (0 disables retention of deactivated history).
+func (s *MemoryInternalStore) SetMaxInactiveHistory(limit int) {
+	if limit < 0 {
+		limit = 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureInitLocked()
+	s.maxInactiveHistory = limit
+	s.maxInactiveSet = true
+	for _, idx := range s.activations {
+		s.evictExcessInactiveLocked(idx)
+	}
+}
+
+// PruneInactiveActivations removes retained deactivated records whose DeactivatedAt is at or
+// before olderThan and returns the number of records removed.
+func (s *MemoryInternalStore) PruneInactiveActivations(olderThan time.Time) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureInitLocked()
+	pruned := 0
+	for _, idx := range s.activations {
+		for devID, rec := range idx.inactive {
+			if rec.DeactivatedAt != nil && !rec.DeactivatedAt.After(olderThan) {
+				delete(idx.inactive, devID)
+				delete(s.activationByID, rec.ID)
+				pruned++
+			}
+		}
+		if pruned > 0 {
+			s.compactInactiveOrderLocked(idx)
+		}
+	}
+	return pruned
+}
+
+// InactiveHistoryCount returns the number of deactivated historical device records currently
+// retained for licenseID.
+func (s *MemoryInternalStore) InactiveHistoryCount(licenseID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx, ok := s.activations[licenseID]
+	if !ok {
+		return 0
+	}
+	return len(idx.inactive)
 }
 
 func cloneInternalLicenseExpiry(t *time.Time) *time.Time {
@@ -256,19 +404,7 @@ func (s *MemoryInternalStore) PutLicense(lic InternalLicense) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if s.licenses == nil {
-		s.licenses = make(map[string]InternalLicense)
-	}
-	if s.licenseKeysByID == nil {
-		s.licenseKeysByID = make(map[string]string)
-		for key, existing := range s.licenses {
-			s.licenseKeysByID[existing.ID] = key
-		}
-	}
-	if s.activations == nil {
-		s.activations = make(map[string][]InternalActivation)
-	}
+	s.ensureInitLocked()
 
 	if old, ok := s.licenses[compositeKey]; ok {
 		// License identity is stable across updates so existing activations stay attached.
@@ -309,11 +445,13 @@ func (s *MemoryInternalStore) FindLicense(_ context.Context, appID, key string) 
 func (s *MemoryInternalStore) ListActiveActivations(_ context.Context, licenseID string) ([]InternalActivation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []InternalActivation
-	for _, a := range s.activations[licenseID] {
-		if a.DeactivatedAt == nil {
-			out = append(out, a)
-		}
+	idx, ok := s.activations[licenseID]
+	if !ok || len(idx.active) == 0 {
+		return nil, nil
+	}
+	out := make([]InternalActivation, 0, len(idx.active))
+	for _, rec := range idx.active {
+		out = append(out, *rec)
 	}
 	return out, nil
 }
@@ -321,65 +459,64 @@ func (s *MemoryInternalStore) ListActiveActivations(_ context.Context, licenseID
 func (s *MemoryInternalStore) ActivateDevice(_ context.Context, licenseID string, maxActivations int, act InternalActivation, now time.Time) (string, bool, int, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureInitLocked()
 
-	list := s.activations[licenseID]
-	activeCount := 0
-	activeIdx := -1
-	existingIdx := -1
-	for i := range list {
-		if list[i].DeactivatedAt == nil {
-			activeCount++
-			if activeIdx < 0 && list[i].DeviceID == act.DeviceID {
-				activeIdx = i
-			}
-		} else if list[i].DeviceID == act.DeviceID {
-			existingIdx = i
+	idx := s.getOrCreateIndexLocked(licenseID)
+
+	if existing, ok := idx.active[act.DeviceID]; ok {
+		existing.DeviceName = act.DeviceName
+		if now.After(existing.LastSeenAt) {
+			existing.LastSeenAt = now
 		}
+		return existing.ID, true, len(idx.active), false, nil
 	}
 
-	if activeIdx >= 0 {
-		list[activeIdx].DeviceName = act.DeviceName
-		list[activeIdx].LastSeenAt = now
-		s.activations[licenseID] = list
-		return list[activeIdx].ID, true, activeCount, false, nil
-	}
-
+	activeCount := len(idx.active)
 	if activeCount >= maxActivations {
 		return "", false, activeCount, true, nil
 	}
 
-	if existingIdx >= 0 {
-		list[existingIdx].CreatedAt = now
-		list[existingIdx].LastSeenAt = now
-		list[existingIdx].DeactivatedAt = nil
-		list[existingIdx].DeviceName = act.DeviceName
-		list[existingIdx].IPAddress = act.IPAddress
-		list[existingIdx].UserAgent = act.UserAgent
-		s.activations[licenseID] = list
-		return list[existingIdx].ID, false, activeCount + 1, false, nil
+	if hist, ok := idx.inactive[act.DeviceID]; ok {
+		delete(idx.inactive, act.DeviceID)
+		hist.CreatedAt = now
+		if now.After(hist.LastSeenAt) {
+			hist.LastSeenAt = now
+		}
+		hist.DeactivatedAt = nil
+		hist.DeviceName = act.DeviceName
+		hist.IPAddress = act.IPAddress
+		hist.UserAgent = act.UserAgent
+		idx.active[act.DeviceID] = hist
+		idx.activeByID[hist.ID] = hist
+		s.activationByID[hist.ID] = hist
+		return hist.ID, false, len(idx.active), false, nil
 	}
 
 	s.nextID++
 	id := fmt.Sprintf("act_%d", s.nextID)
-	act.ID = id
-	act.LicenseID = licenseID
-	act.CreatedAt = now
-	act.LastSeenAt = now
-	act.DeactivatedAt = nil
-	s.activations[licenseID] = append(list, act)
-	return id, false, activeCount + 1, false, nil
+	rec := &InternalActivation{
+		ID:            id,
+		LicenseID:     licenseID,
+		DeviceID:      act.DeviceID,
+		DeviceName:    act.DeviceName,
+		IPAddress:     act.IPAddress,
+		UserAgent:     act.UserAgent,
+		CreatedAt:     now,
+		LastSeenAt:    now,
+		DeactivatedAt: nil,
+	}
+	idx.active[act.DeviceID] = rec
+	idx.activeByID[rec.ID] = rec
+	s.activationByID[rec.ID] = rec
+	return id, false, len(idx.active), false, nil
 }
 
 func (s *MemoryInternalStore) TouchActivation(_ context.Context, activationID string, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for licID, list := range s.activations {
-		for i := range list {
-			if list[i].ID == activationID {
-				list[i].LastSeenAt = now
-				s.activations[licID] = list
-				return nil
-			}
+	if rec, ok := s.activationByID[activationID]; ok {
+		if now.After(rec.LastSeenAt) {
+			rec.LastSeenAt = now
 		}
 	}
 	return nil
@@ -388,16 +525,32 @@ func (s *MemoryInternalStore) TouchActivation(_ context.Context, activationID st
 func (s *MemoryInternalStore) DeactivateActivation(_ context.Context, licenseID, activationID string, now time.Time) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	list := s.activations[licenseID]
-	for i := range list {
-		if list[i].ID == activationID && list[i].DeactivatedAt == nil {
-			t := now
-			list[i].DeactivatedAt = &t
-			s.activations[licenseID] = list
-			return true, nil
-		}
+	s.ensureInitLocked()
+
+	idx, ok := s.activations[licenseID]
+	if !ok {
+		return false, nil
 	}
-	return false, nil
+	rec, ok := idx.activeByID[activationID]
+	if !ok || rec.DeactivatedAt != nil {
+		return false, nil
+	}
+	t := now
+	rec.DeactivatedAt = &t
+	delete(idx.active, rec.DeviceID)
+	delete(idx.activeByID, rec.ID)
+
+	if s.maxInactiveHistory > 0 {
+		if old, replaced := idx.inactive[rec.DeviceID]; replaced && old.ID != rec.ID {
+			delete(s.activationByID, old.ID)
+		}
+		idx.inactive[rec.DeviceID] = rec
+		idx.inactiveOrder = append(idx.inactiveOrder, rec.DeviceID)
+		s.evictExcessInactiveLocked(idx)
+	} else {
+		delete(s.activationByID, rec.ID)
+	}
+	return true, nil
 }
 
 // InternalProvider implements Provider using an InternalStore.
@@ -426,7 +579,7 @@ func (p *InternalProvider) nowUTC() time.Time {
 func (p *InternalProvider) Activate(ctx context.Context, req ActivateRequest) (LicenseResult, error) {
 	lic, err := p.Store.FindLicense(ctx, req.AppID, req.LicenseKey)
 	if err != nil {
-		return LicenseResult{}, fmt.Errorf("%w: %v", ErrUpstreamUnavailable, err)
+		return LicenseResult{}, fmt.Errorf("%w: %w", ErrUpstreamUnavailable, err)
 	}
 	if lic == nil {
 		return LicenseResult{Valid: false, ErrorCode: CodeLicenseNotFound, Message: "License key not found"}, nil
@@ -442,7 +595,7 @@ func (p *InternalProvider) Activate(ctx context.Context, req ActivateRequest) (L
 		UserAgent:  CleanDeviceField(req.UserAgent),
 	}, now)
 	if err != nil {
-		return LicenseResult{}, fmt.Errorf("%w: %v", ErrUpstreamUnavailable, err)
+		return LicenseResult{}, fmt.Errorf("%w: %w", ErrUpstreamUnavailable, err)
 	}
 	maxAct := lic.MaxActivations
 	if limitReached {
@@ -477,7 +630,7 @@ func (p *InternalProvider) Activate(ctx context.Context, req ActivateRequest) (L
 func (p *InternalProvider) Validate(ctx context.Context, req ValidateRequest) (LicenseResult, error) {
 	lic, err := p.Store.FindLicense(ctx, req.AppID, req.LicenseKey)
 	if err != nil {
-		return LicenseResult{}, fmt.Errorf("%w: %v", ErrUpstreamUnavailable, err)
+		return LicenseResult{}, fmt.Errorf("%w: %w", ErrUpstreamUnavailable, err)
 	}
 	if lic == nil {
 		return LicenseResult{Valid: false, ErrorCode: CodeLicenseNotFound, Message: "License key not found"}, nil
@@ -488,7 +641,7 @@ func (p *InternalProvider) Validate(ctx context.Context, req ValidateRequest) (L
 	}
 	active, err := p.Store.ListActiveActivations(ctx, lic.ID)
 	if err != nil {
-		return LicenseResult{}, fmt.Errorf("%w: %v", ErrUpstreamUnavailable, err)
+		return LicenseResult{}, fmt.Errorf("%w: %w", ErrUpstreamUnavailable, err)
 	}
 	used := len(active)
 	maxAct := lic.MaxActivations
@@ -540,7 +693,7 @@ func (p *InternalProvider) Validate(ctx context.Context, req ValidateRequest) (L
 func (p *InternalProvider) Deactivate(ctx context.Context, req DeactivateRequest) (LicenseResult, error) {
 	lic, err := p.Store.FindLicense(ctx, req.AppID, req.LicenseKey)
 	if err != nil {
-		return LicenseResult{}, fmt.Errorf("%w: %v", ErrUpstreamUnavailable, err)
+		return LicenseResult{}, fmt.Errorf("%w: %w", ErrUpstreamUnavailable, err)
 	}
 	if lic == nil {
 		return LicenseResult{Valid: false, ErrorCode: CodeLicenseNotFound, Message: "License key not found"}, nil
@@ -554,7 +707,7 @@ func (p *InternalProvider) Deactivate(ctx context.Context, req DeactivateRequest
 	}
 	ok, err := p.Store.DeactivateActivation(ctx, lic.ID, req.ActivationID, p.nowUTC())
 	if err != nil {
-		return LicenseResult{}, fmt.Errorf("%w: %v", ErrUpstreamUnavailable, err)
+		return LicenseResult{}, fmt.Errorf("%w: %w", ErrUpstreamUnavailable, err)
 	}
 	if !ok {
 		return LicenseResult{Valid: false, ErrorCode: CodeNotActivated, Message: "Activation not found"}, nil
@@ -627,19 +780,19 @@ func (p *PolarProvider) postPolar(ctx context.Context, path string, body any, ds
 	}
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: %v", ErrUpstreamUnavailable, err)
+		return 0, nil, fmt.Errorf("%w: %w", ErrUpstreamUnavailable, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return resp.StatusCode, nil, fmt.Errorf("%w: %v", ErrUpstreamUnavailable, err)
+		return resp.StatusCode, nil, fmt.Errorf("%w: %w", ErrUpstreamUnavailable, err)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 		return resp.StatusCode, respBody, fmt.Errorf("%w: polar HTTP %d", ErrUpstreamUnavailable, resp.StatusCode)
 	}
 	if dst != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && len(respBody) > 0 {
 		if err := json.Unmarshal(respBody, dst); err != nil {
-			return resp.StatusCode, respBody, fmt.Errorf("%w: decode polar json: %v", ErrUpstreamUnavailable, err)
+			return resp.StatusCode, respBody, fmt.Errorf("%w: decode polar json: %w", ErrUpstreamUnavailable, err)
 		}
 	}
 	return resp.StatusCode, respBody, nil
@@ -667,7 +820,7 @@ func (p *PolarProvider) checkBenefitAllowed(ctx context.Context, benefitID strin
 	}
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return false, "", fmt.Errorf("%w: %v", ErrUpstreamUnavailable, err)
+		return false, "", fmt.Errorf("%w: %w", ErrUpstreamUnavailable, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -679,7 +832,7 @@ func (p *PolarProvider) checkBenefitAllowed(ctx context.Context, benefitID strin
 		} `json:"items"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&payload); err != nil {
-		return false, "", fmt.Errorf("%w: %v", ErrUpstreamUnavailable, err)
+		return false, "", fmt.Errorf("%w: %w", ErrUpstreamUnavailable, err)
 	}
 	for _, item := range payload.Items {
 		if slices.Contains(p.cfg.AllowedProductIDs, item.ID) {
@@ -687,6 +840,71 @@ func (p *PolarProvider) checkBenefitAllowed(ctx context.Context, benefitID strin
 		}
 	}
 	return false, CodeProductNotAllowed, nil
+}
+
+type polarErrorPayload struct {
+	Error  string          `json:"error"`
+	Detail json.RawMessage `json:"detail"`
+}
+
+func classifyPolarActivationError(raw []byte) (isLimit bool, detailMsg string) {
+	if len(raw) == 0 {
+		return false, ""
+	}
+	var payload polarErrorPayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return false, ""
+	}
+	errLower := strings.ToLower(strings.TrimSpace(payload.Error))
+	if strings.Contains(errLower, "activation") && strings.Contains(errLower, "limit") {
+		isLimit = true
+	}
+
+	var detailStr string
+	if len(payload.Detail) > 0 {
+		if err := json.Unmarshal(payload.Detail, &detailStr); err == nil {
+			detailMsg = strings.TrimSpace(detailStr)
+			lower := strings.ToLower(detailMsg)
+			if strings.Contains(lower, "activation limit") ||
+				strings.Contains(lower, "limit_activations") ||
+				(strings.Contains(lower, "activation") && (strings.Contains(lower, "limit") || strings.Contains(lower, "maximum"))) {
+				isLimit = true
+			}
+		} else {
+			var items []struct {
+				Msg string `json:"msg"`
+			}
+			if err := json.Unmarshal(payload.Detail, &items); err == nil && len(items) > 0 {
+				msgs := make([]string, 0, len(items))
+				for _, item := range items {
+					if m := strings.TrimSpace(item.Msg); m != "" {
+						msgs = append(msgs, m)
+					}
+				}
+				detailMsg = strings.Join(msgs, "; ")
+			}
+		}
+	}
+	return isLimit, detailMsg
+}
+
+func (p *PolarProvider) rollbackActivation(ctx context.Context, licenseKey, activationID string) error {
+	if strings.TrimSpace(activationID) == "" {
+		return nil
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	res, err := p.Deactivate(cleanupCtx, DeactivateRequest{
+		LicenseKey:   licenseKey,
+		ActivationID: activationID,
+	})
+	if err != nil {
+		return err
+	}
+	if !res.Valid && res.ErrorCode != CodeLicenseNotFound {
+		return fmt.Errorf("%s", res.Message)
+	}
+	return nil
 }
 
 func (p *PolarProvider) Activate(ctx context.Context, req ActivateRequest) (LicenseResult, error) {
@@ -717,17 +935,40 @@ func (p *PolarProvider) Activate(ctx context.Context, req ActivateRequest) (Lice
 	if status == http.StatusNotFound {
 		return LicenseResult{Valid: false, ErrorCode: CodeLicenseNotFound, Message: "License not found"}, nil
 	}
-	if status == http.StatusUnprocessableEntity || ((status < 200 || status >= 300) && strings.Contains(strings.ToLower(string(raw)), "limit")) {
-		return LicenseResult{Valid: false, ErrorCode: CodeActivationLimitReached, Message: "Activation limit reached"}, nil
-	}
 	if status < 200 || status >= 300 {
-		return LicenseResult{Valid: false, Message: fmt.Sprintf("Polar activation failed (HTTP %d)", status)}, nil
+		isLimit, detail := classifyPolarActivationError(raw)
+		if isLimit {
+			return LicenseResult{Valid: false, ErrorCode: CodeActivationLimitReached, Message: "Activation limit reached"}, nil
+		}
+		if status == http.StatusUnprocessableEntity || status == http.StatusBadRequest {
+			msg := detail
+			if msg == "" {
+				msg = fmt.Sprintf("Polar activation validation failed (HTTP %d)", status)
+			}
+			return LicenseResult{Valid: false, ErrorCode: CodeInvalidRequest, Message: msg}, nil
+		}
+		msg := detail
+		if msg == "" {
+			msg = fmt.Sprintf("Polar activation failed (HTTP %d)", status)
+		}
+		return LicenseResult{Valid: false, Message: msg}, nil
 	}
 	allowed, code, err := p.checkBenefitAllowed(ctx, parsed.LicenseKey.BenefitID)
 	if err != nil {
+		if rollbackErr := p.rollbackActivation(ctx, req.LicenseKey, parsed.ID); rollbackErr != nil {
+			return LicenseResult{ActivationID: parsed.ID}, fmt.Errorf("%w (rollback deactivation of %s failed: %w)", err, parsed.ID, rollbackErr)
+		}
 		return LicenseResult{}, err
 	}
 	if !allowed {
+		if rollbackErr := p.rollbackActivation(ctx, req.LicenseKey, parsed.ID); rollbackErr != nil {
+			return LicenseResult{
+				Valid:        false,
+				ErrorCode:    code,
+				ActivationID: parsed.ID,
+				Message:      "License does not belong to an allowed product",
+			}, fmt.Errorf("%w: rollback deactivation of %s failed: %w", ErrUpstreamUnavailable, parsed.ID, rollbackErr)
+		}
 		return LicenseResult{Valid: false, ErrorCode: code, Message: "License does not belong to an allowed product"}, nil
 	}
 	return LicenseResult{
@@ -833,33 +1074,41 @@ func NewLemonSqueezyProvider(cfg LemonSqueezyProviderConfig) *LemonSqueezyProvid
 
 func (p *LemonSqueezyProvider) Kind() ProviderKind { return ProviderLemonSqueezy }
 
-func (p *LemonSqueezyProvider) postLS(ctx context.Context, path string, body map[string]string, dst any) error {
+func (p *LemonSqueezyProvider) postLS(ctx context.Context, path string, body map[string]string, dst any) (int, []byte, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
-		return err
+		return 0, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.cfg.BaseURL+path, bytes.NewReader(raw))
 	if err != nil {
-		return err
+		return 0, nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrUpstreamUnavailable, err)
+		return 0, nil, fmt.Errorf("%w: %w", ErrUpstreamUnavailable, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-		return fmt.Errorf("%w: lemonsqueezy HTTP %d", ErrUpstreamUnavailable, resp.StatusCode)
-	}
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrUpstreamUnavailable, err)
+		return resp.StatusCode, nil, fmt.Errorf("%w: %w", ErrUpstreamUnavailable, err)
 	}
-	if err := json.Unmarshal(respBody, dst); err != nil {
-		return fmt.Errorf("%w: decode lemonsqueezy json: %v", ErrUpstreamUnavailable, err)
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return resp.StatusCode, respBody, fmt.Errorf("%w: lemonsqueezy HTTP %d", ErrUpstreamUnavailable, resp.StatusCode)
 	}
-	return nil
+	if dst != nil {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if err := json.Unmarshal(respBody, dst); err != nil {
+				return resp.StatusCode, respBody, fmt.Errorf("%w: decode lemonsqueezy json: %w", ErrUpstreamUnavailable, err)
+			}
+		} else if len(respBody) > 0 {
+			// Best-effort decode for structured 4xx error payloads; non-JSON or empty 4xx bodies
+			// remain permanent HTTP client failures rather than transient ErrUpstreamUnavailable.
+			_ = json.Unmarshal(respBody, dst)
+		}
+	}
+	return resp.StatusCode, respBody, nil
 }
 
 func lsErrorCode(errMsg string) string {
@@ -884,6 +1133,32 @@ func lsStatusErrorCode(status string) string {
 	}
 }
 
+func lsHTTPFailureResult(status int, errMsg, keyStatus, fallbackMsg string) LicenseResult {
+	code := lsErrorCode(errMsg)
+	if code == "" {
+		code = lsStatusErrorCode(keyStatus)
+	}
+	if code == "" {
+		switch status {
+		case http.StatusNotFound:
+			code = CodeLicenseNotFound
+		case http.StatusBadRequest, http.StatusUnprocessableEntity:
+			code = CodeInvalidRequest
+		}
+	}
+	msg := strings.TrimSpace(errMsg)
+	if msg == "" {
+		if status == http.StatusNotFound {
+			msg = "License not found"
+		} else if status < 200 || status >= 300 {
+			msg = fmt.Sprintf("LemonSqueezy request failed (HTTP %d)", status)
+		} else {
+			msg = fallbackMsg
+		}
+	}
+	return LicenseResult{Valid: false, ErrorCode: code, Message: msg}
+}
+
 func (p *LemonSqueezyProvider) checkMetaAllowed(storeID, productID json.Number) bool {
 	if p.cfg.StoreID != "" && storeID.String() != "" && storeID.String() != p.cfg.StoreID {
 		return false
@@ -892,6 +1167,25 @@ func (p *LemonSqueezyProvider) checkMetaAllowed(storeID, productID json.Number) 
 		return false
 	}
 	return true
+}
+
+func (p *LemonSqueezyProvider) rollbackActivation(ctx context.Context, licenseKey, instanceID string) error {
+	if strings.TrimSpace(instanceID) == "" {
+		return nil
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	res, err := p.Deactivate(cleanupCtx, DeactivateRequest{
+		LicenseKey:   licenseKey,
+		ActivationID: instanceID,
+	})
+	if err != nil {
+		return err
+	}
+	if !res.Valid && res.ErrorCode != CodeLicenseNotFound {
+		return fmt.Errorf("%s", res.Message)
+	}
+	return nil
 }
 
 func (p *LemonSqueezyProvider) Activate(ctx context.Context, req ActivateRequest) (LicenseResult, error) {
@@ -907,8 +1201,8 @@ func (p *LemonSqueezyProvider) Activate(ctx context.Context, req ActivateRequest
 		Error      string `json:"error"`
 		LicenseKey struct {
 			Status          string `json:"status"`
-			ActivationLimit int    `json:"activation_limit"`
-			ActivationUsage int    `json:"activation_usage"`
+			ActivationLimit *int   `json:"activation_limit"`
+			ActivationUsage *int   `json:"activation_usage"`
 		} `json:"license_key"`
 		Instance struct {
 			ID string `json:"id"`
@@ -918,34 +1212,33 @@ func (p *LemonSqueezyProvider) Activate(ctx context.Context, req ActivateRequest
 			ProductID json.Number `json:"product_id"`
 		} `json:"meta"`
 	}
-	if err := p.postLS(ctx, "/v1/licenses/activate", map[string]string{
+	status, _, err := p.postLS(ctx, "/v1/licenses/activate", map[string]string{
 		"license_key":   strings.TrimSpace(req.LicenseKey),
 		"instance_name": name,
-	}, &parsed); err != nil {
+	}, &parsed)
+	if err != nil {
 		return LicenseResult{}, err
 	}
-	if !parsed.Activated {
-		code := lsErrorCode(parsed.Error)
-		if code == "" {
-			code = lsStatusErrorCode(parsed.LicenseKey.Status)
-		}
-		msg := parsed.Error
-		if msg == "" {
-			msg = "Failed to activate license"
-		}
-		return LicenseResult{Valid: false, ErrorCode: code, Message: msg}, nil
+	if status < 200 || status >= 300 || !parsed.Activated {
+		return lsHTTPFailureResult(status, parsed.Error, parsed.LicenseKey.Status, "Failed to activate license"), nil
 	}
 	if !p.checkMetaAllowed(parsed.Meta.StoreID, parsed.Meta.ProductID) {
+		if rollbackErr := p.rollbackActivation(ctx, req.LicenseKey, parsed.Instance.ID); rollbackErr != nil {
+			return LicenseResult{
+				Valid:        false,
+				ErrorCode:    CodeProductNotAllowed,
+				ActivationID: parsed.Instance.ID,
+				Message:      "License does not belong to this product",
+			}, fmt.Errorf("%w: rollback deactivation of %s failed: %w", ErrUpstreamUnavailable, parsed.Instance.ID, rollbackErr)
+		}
 		return LicenseResult{Valid: false, ErrorCode: CodeProductNotAllowed, Message: "License does not belong to this product"}, nil
 	}
-	used := parsed.LicenseKey.ActivationUsage
-	limit := parsed.LicenseKey.ActivationLimit
 	return LicenseResult{
 		Valid:           true,
 		Status:          StatusActive,
 		ActivationID:    parsed.Instance.ID,
-		ActivationsUsed: &used,
-		MaxActivations:  &limit,
+		ActivationsUsed: parsed.LicenseKey.ActivationUsage,
+		MaxActivations:  parsed.LicenseKey.ActivationLimit,
 		Message:         "License activated successfully",
 	}, nil
 }
@@ -960,39 +1253,30 @@ func (p *LemonSqueezyProvider) Validate(ctx context.Context, req ValidateRequest
 		Error      string `json:"error"`
 		LicenseKey struct {
 			Status          string `json:"status"`
-			ActivationLimit int    `json:"activation_limit"`
-			ActivationUsage int    `json:"activation_usage"`
+			ActivationLimit *int   `json:"activation_limit"`
+			ActivationUsage *int   `json:"activation_usage"`
 		} `json:"license_key"`
 		Meta struct {
 			StoreID   json.Number `json:"store_id"`
 			ProductID json.Number `json:"product_id"`
 		} `json:"meta"`
 	}
-	if err := p.postLS(ctx, "/v1/licenses/validate", body, &parsed); err != nil {
+	status, _, err := p.postLS(ctx, "/v1/licenses/validate", body, &parsed)
+	if err != nil {
 		return LicenseResult{}, err
 	}
-	if !parsed.Valid {
-		code := lsErrorCode(parsed.Error)
-		if code == "" {
-			code = lsStatusErrorCode(parsed.LicenseKey.Status)
-		}
-		msg := parsed.Error
-		if msg == "" {
-			msg = "License is not valid"
-		}
-		return LicenseResult{Valid: false, ErrorCode: code, Message: msg}, nil
+	if status < 200 || status >= 300 || !parsed.Valid {
+		return lsHTTPFailureResult(status, parsed.Error, parsed.LicenseKey.Status, "License is not valid"), nil
 	}
 	if !p.checkMetaAllowed(parsed.Meta.StoreID, parsed.Meta.ProductID) {
 		return LicenseResult{Valid: false, ErrorCode: CodeProductNotAllowed, Message: "License does not belong to this product"}, nil
 	}
-	used := parsed.LicenseKey.ActivationUsage
-	limit := parsed.LicenseKey.ActivationLimit
 	return LicenseResult{
 		Valid:           true,
 		Status:          StatusActive,
 		ActivationID:    req.ActivationID,
-		ActivationsUsed: &used,
-		MaxActivations:  &limit,
+		ActivationsUsed: parsed.LicenseKey.ActivationUsage,
+		MaxActivations:  parsed.LicenseKey.ActivationLimit,
 		Message:         "License is valid",
 	}, nil
 }
@@ -1002,18 +1286,15 @@ func (p *LemonSqueezyProvider) Deactivate(ctx context.Context, req DeactivateReq
 		Deactivated bool   `json:"deactivated"`
 		Error       string `json:"error"`
 	}
-	if err := p.postLS(ctx, "/v1/licenses/deactivate", map[string]string{
+	status, _, err := p.postLS(ctx, "/v1/licenses/deactivate", map[string]string{
 		"license_key": strings.TrimSpace(req.LicenseKey),
 		"instance_id": strings.TrimSpace(req.ActivationID),
-	}, &parsed); err != nil {
+	}, &parsed)
+	if err != nil {
 		return LicenseResult{}, err
 	}
-	if !parsed.Deactivated {
-		msg := parsed.Error
-		if msg == "" {
-			msg = "Failed to deactivate license"
-		}
-		return LicenseResult{Valid: false, ErrorCode: lsErrorCode(parsed.Error), Message: msg}, nil
+	if status < 200 || status >= 300 || !parsed.Deactivated {
+		return lsHTTPFailureResult(status, parsed.Error, "", "Failed to deactivate license"), nil
 	}
 	return LicenseResult{Valid: true, Message: "License deactivated successfully"}, nil
 }

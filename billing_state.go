@@ -73,17 +73,17 @@ type BillingActivation struct {
 	UserID     string
 }
 
-func (a *BillingActivation) subscription() *BillingSubscription {
+func (a *BillingActivation) resolveSubscription() (*BillingSubscription, string) {
 	if a == nil {
-		return nil
+		return nil, ""
 	}
 	if a.License != nil && a.License.Subscription != nil {
-		return a.License.Subscription
+		return a.License.Subscription, "license"
 	}
 	if a.Membership != nil && a.Membership.Subscription != nil {
-		return a.Membership.Subscription
+		return a.Membership.Subscription, "membership"
 	}
-	return nil
+	return nil, ""
 }
 
 // DesktopBillingState is the resolved billing state reported to desktop apps.
@@ -103,9 +103,10 @@ type DesktopBillingState struct {
 
 // BillingStateOptions customizes trial length, annual discount, and plan classification.
 type BillingStateOptions struct {
-	Plans                 PlanClassifier
-	TrialLengthDays       int // defaults to DefaultDesktopTrialDays (14)
-	AnnualDiscountPercent int // defaults to DefaultAnnualDiscountPercent (20)
+	Plans                    PlanClassifier
+	TrialLengthDays          int  // defaults to DefaultDesktopTrialDays (14)
+	AnnualDiscountPercent    int  // defaults to DefaultAnnualDiscountPercent (20) unless AnnualDiscountPercentSet is true
+	AnnualDiscountPercentSet bool // when true, distinguishes an explicit 0% annual discount from an unspecified option
 }
 
 // SubscriptionState holds the normalized state of a BillingSubscription.
@@ -136,8 +137,16 @@ func ParseFlexibleDate(raw string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+func hasText(s *string) bool {
+	return s != nil && strings.TrimSpace(*s) != ""
+}
+
+func isPolarProvider(provider string) bool {
+	return strings.EqualFold(strings.TrimSpace(provider), "Polar")
+}
+
 func toISODate(raw *string) *string {
-	if raw == nil || *raw == "" {
+	if !hasText(raw) {
 		return nil
 	}
 	t, ok := ParseFlexibleDate(*raw)
@@ -205,8 +214,8 @@ func StateForSubscription(sub *BillingSubscription) SubscriptionState {
 	}
 	status := strings.ToLower(strings.TrimSpace(sub.Status))
 	paidThroughCancel := toISODate(sub.CancellationEffectiveDate)
-	if strings.EqualFold(sub.BillingProvider, "Polar") {
-		cancelled := status == "canceled" || (sub.CancellationEffectiveDate != nil && *sub.CancellationEffectiveDate != "")
+	if isPolarProvider(sub.BillingProvider) {
+		cancelled := status == "canceled" || hasText(sub.CancellationEffectiveDate)
 		if cancelled {
 			pt := paidThroughCancel
 			if pt == nil {
@@ -222,7 +231,7 @@ func StateForSubscription(sub *BillingSubscription) SubscriptionState {
 	if status == "deleted" {
 		return SubscriptionState{State: "deleted", PaidThrough: paidThroughCancel}
 	}
-	if (sub.PausedAt != nil && *sub.PausedAt != "") || status == "paused" {
+	if hasText(sub.PausedAt) || status == "paused" {
 		return SubscriptionState{
 			State:        "paused",
 			PaidThrough:  toISODate(sub.PausedFrom),
@@ -251,8 +260,13 @@ func ComputeDesktopBillingState(activation *BillingActivation, opts BillingState
 		trialDays = DefaultDesktopTrialDays
 	}
 	annualDiscount := opts.AnnualDiscountPercent
-	if annualDiscount == 0 {
+	if !opts.AnnualDiscountPercentSet && annualDiscount == 0 {
 		annualDiscount = DefaultAnnualDiscountPercent
+	}
+	if annualDiscount < 0 {
+		annualDiscount = 0
+	} else if annualDiscount > 100 {
+		annualDiscount = 100
 	}
 	result := DesktopBillingState{
 		AnnualDiscountPercent: annualDiscount,
@@ -263,7 +277,7 @@ func ComputeDesktopBillingState(activation *BillingActivation, opts BillingState
 	if activation == nil {
 		return result
 	}
-	sub := activation.subscription()
+	sub, subSource := activation.resolveSubscription()
 	if activation.License != nil && sub == nil {
 		plan := "none"
 		if activation.License.Lifetime {
@@ -287,7 +301,7 @@ func ComputeDesktopBillingState(activation *BillingActivation, opts BillingState
 			subSt = StateForSubscription(sub)
 		}
 
-		isTrialingPolarSub := !isLifetime && strings.EqualFold(sub.BillingProvider, "Polar") && sub.Status == "trialing"
+		isTrialingPolarSub := !isLifetime && isPolarProvider(sub.BillingProvider) && subSt.State == "trialing"
 
 		result.State = subSt.State
 		result.PaidThrough = subSt.PaidThrough
@@ -300,11 +314,7 @@ func ComputeDesktopBillingState(activation *BillingActivation, opts BillingState
 		} else {
 			result.Plan = "monthly"
 		}
-		if activation.License != nil {
-			result.Source = "license"
-		} else {
-			result.Source = "membership"
-		}
+		result.Source = subSource
 		subID := sub.ID
 		result.SubscriptionID = &subID
 		if isTrialingPolarSub {
@@ -317,13 +327,27 @@ func ComputeDesktopBillingState(activation *BillingActivation, opts BillingState
 		return result
 	}
 	if activation.Trial != nil {
+		nowUTC := now.UTC()
+		trialStart, trialEnd := StartTrial(TrialPolicy{TrialDays: trialDays}, activation.Trial.CreatedAt)
+		trialStatus := ComputeTrialStatus(TrialPolicy{TrialDays: trialDays}, MachineTrialState{
+			TrialStartedAt: &trialStart,
+			TrialEndsAt:    &trialEnd,
+		}, nowUTC)
+
 		result.IsOwner = true
 		result.Plan = "trial"
 		result.Source = "trial"
-		result.State = "trialing"
-		td := elapsedWholeDays(activation.Trial.CreatedAt, now)
+		td := elapsedWholeDays(trialStart, nowUTC)
+		if trialStatus.Expired {
+			result.State = "expired"
+			if td > trialDays {
+				td = trialDays
+			}
+		} else {
+			result.State = "trialing"
+		}
 		result.TrialDay = &td
-		ends := activation.Trial.CreatedAt.In(now.Location()).AddDate(0, 0, trialDays).Format("2006-01-02")
+		ends := trialEnd.Format("2006-01-02")
 		result.TrialEndsAt = &ends
 		return result
 	}

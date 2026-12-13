@@ -227,11 +227,13 @@ func PortalSessionCodeCandidates(token string) []string {
 // SlidingWindowLimiter is a thread-safe sliding-window rate limiter supporting
 // Release so failed downstream sends (e.g. transient email errors) don't burn slots.
 type SlidingWindowLimiter struct {
-	mu      sync.Mutex
-	limit   int
-	window  time.Duration
-	entries map[string][]time.Time
-	nowFunc func() time.Time
+	mu            sync.Mutex
+	limit         int
+	window        time.Duration
+	entries       map[string][]time.Time
+	nowFunc       func() time.Time
+	lastSweep     time.Time
+	opsSinceSweep int
 }
 
 // NewSlidingWindowLimiter constructs a SlidingWindowLimiter.
@@ -254,11 +256,53 @@ func (l *SlidingWindowLimiter) SetClock(fn func() time.Time) {
 	l.mu.Unlock()
 }
 
+func (l *SlidingWindowLimiter) sweepLocked(now time.Time) int {
+	cutoff := now.Add(-l.window)
+	removed := 0
+	for k, prev := range l.entries {
+		kept := prev[:0]
+		for _, t := range prev {
+			if t.After(cutoff) {
+				kept = append(kept, t)
+			}
+		}
+		if len(kept) == 0 {
+			delete(l.entries, k)
+			removed++
+		} else {
+			l.entries[k] = kept
+		}
+	}
+	l.lastSweep = now
+	l.opsSinceSweep = 0
+	return removed
+}
+
+func (l *SlidingWindowLimiter) maybeSweepLocked(now time.Time) {
+	l.opsSinceSweep++
+	if l.lastSweep.IsZero() {
+		l.lastSweep = now
+		return
+	}
+	if now.Sub(l.lastSweep) >= l.window || l.opsSinceSweep >= 64 {
+		l.sweepLocked(now)
+	}
+}
+
+// Cleanup removes all keys whose sliding-window entries have expired and returns
+// the number of keys purged.
+func (l *SlidingWindowLimiter) Cleanup() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.sweepLocked(l.nowFunc())
+}
+
 // Allow checks whether key is within its quota and records an attempt when allowed.
 func (l *SlidingWindowLimiter) Allow(key string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.nowFunc()
+	l.maybeSweepLocked(now)
 	cutoff := now.Add(-l.window)
 	prev := l.entries[key]
 	kept := prev[:0]
@@ -285,18 +329,22 @@ func (l *SlidingWindowLimiter) Release(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	prev := l.entries[key]
-	if len(prev) > 0 {
-		l.entries[key] = prev[:len(prev)-1]
+	if len(prev) <= 1 {
+		delete(l.entries, key)
+		return
 	}
+	l.entries[key] = prev[:len(prev)-1]
 }
 
 // FailureTracker tracks failed verification attempts within a rolling lockout window.
 type FailureTracker struct {
-	mu          sync.Mutex
-	maxFailures int
-	window      time.Duration
-	entries     map[string][]time.Time
-	nowFunc     func() time.Time
+	mu            sync.Mutex
+	maxFailures   int
+	window        time.Duration
+	entries       map[string][]time.Time
+	nowFunc       func() time.Time
+	lastSweep     time.Time
+	opsSinceSweep int
 }
 
 // NewFailureTracker constructs a FailureTracker.
@@ -319,11 +367,53 @@ func (f *FailureTracker) SetClock(fn func() time.Time) {
 	f.mu.Unlock()
 }
 
+func (f *FailureTracker) sweepLocked(now time.Time) int {
+	cutoff := now.Add(-f.window)
+	removed := 0
+	for k, prev := range f.entries {
+		kept := prev[:0]
+		for _, t := range prev {
+			if t.After(cutoff) {
+				kept = append(kept, t)
+			}
+		}
+		if len(kept) == 0 {
+			delete(f.entries, k)
+			removed++
+		} else {
+			f.entries[k] = kept
+		}
+	}
+	f.lastSweep = now
+	f.opsSinceSweep = 0
+	return removed
+}
+
+func (f *FailureTracker) maybeSweepLocked(now time.Time) {
+	f.opsSinceSweep++
+	if f.lastSweep.IsZero() {
+		f.lastSweep = now
+		return
+	}
+	if now.Sub(f.lastSweep) >= f.window || f.opsSinceSweep >= 64 {
+		f.sweepLocked(now)
+	}
+}
+
+// Cleanup removes all keys whose failure entries have expired and returns
+// the number of keys purged.
+func (f *FailureTracker) Cleanup() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sweepLocked(f.nowFunc())
+}
+
 // IsLocked reports whether key has reached maxFailures within window.
 func (f *FailureTracker) IsLocked(key string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	now := f.nowFunc()
+	f.maybeSweepLocked(now)
 	cutoff := now.Add(-f.window)
 	prev := f.entries[key]
 	kept := prev[:0]
@@ -345,6 +435,7 @@ func (f *FailureTracker) RecordFailure(key string) (lockedNow bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	now := f.nowFunc()
+	f.maybeSweepLocked(now)
 	cutoff := now.Add(-f.window)
 	prev := f.entries[key]
 	kept := prev[:0]
@@ -395,11 +486,14 @@ type memorySessionEntry struct {
 	expiresAt time.Time
 }
 
-// MemoryPortalStore is a thread-safe in-memory PortalStore.
+// MemoryPortalStore is a thread-safe in-memory PortalStore with opportunistic expiration cleanup.
 type MemoryPortalStore struct {
-	mu       sync.Mutex
-	otps     map[string]memoryOTPEntry
-	sessions map[string]memorySessionEntry // key: scope + "\x00" + code
+	mu            sync.Mutex
+	otps          map[string]memoryOTPEntry
+	sessions      map[string]memorySessionEntry // key: scope + "\x00" + code
+	nowFunc       func() time.Time
+	lastSweep     time.Time
+	opsSinceSweep int
 }
 
 // NewMemoryPortalStore constructs a MemoryPortalStore.
@@ -407,7 +501,72 @@ func NewMemoryPortalStore() *MemoryPortalStore {
 	return &MemoryPortalStore{
 		otps:     make(map[string]memoryOTPEntry),
 		sessions: make(map[string]memorySessionEntry),
+		nowFunc:  time.Now,
 	}
+}
+
+// SetClock overrides the clock used by MemoryPortalStore for opportunistic cleanup on writes.
+func (s *MemoryPortalStore) SetClock(fn func() time.Time) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	s.nowFunc = fn
+	s.mu.Unlock()
+}
+
+func (s *MemoryPortalStore) ensureInitLocked() {
+	if s.otps == nil {
+		s.otps = make(map[string]memoryOTPEntry)
+	}
+	if s.sessions == nil {
+		s.sessions = make(map[string]memorySessionEntry)
+	}
+	if s.nowFunc == nil {
+		s.nowFunc = time.Now
+	}
+}
+
+func (s *MemoryPortalStore) sweepLocked(now time.Time) int {
+	removed := 0
+	for k, entry := range s.otps {
+		if entry.used || !entry.expiresAt.After(now) {
+			delete(s.otps, k)
+			removed++
+		}
+	}
+	for k, entry := range s.sessions {
+		if !entry.expiresAt.After(now) {
+			delete(s.sessions, k)
+			removed++
+		}
+	}
+	s.lastSweep = now
+	s.opsSinceSweep = 0
+	return removed
+}
+
+func (s *MemoryPortalStore) maybeSweepLocked(now time.Time) {
+	s.opsSinceSweep++
+	if s.lastSweep.IsZero() {
+		s.lastSweep = now
+		return
+	}
+	if now.Sub(s.lastSweep) >= time.Minute || s.opsSinceSweep >= 64 {
+		s.sweepLocked(now)
+	}
+}
+
+// Cleanup removes all expired or consumed OTPs and expired sessions as of now,
+// returning the total number of entries removed.
+func (s *MemoryPortalStore) Cleanup(now time.Time) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureInitLocked()
+	if now.IsZero() {
+		now = s.nowFunc().UTC()
+	}
+	return s.sweepLocked(now)
 }
 
 func portalScopeEmailKey(scope, email string) string {
@@ -417,6 +576,8 @@ func portalScopeEmailKey(scope, email string) string {
 func (s *MemoryPortalStore) SaveOTP(_ context.Context, scope, email, code string, expiresAt time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureInitLocked()
+	s.maybeSweepLocked(s.nowFunc().UTC())
 	s.otps[portalScopeEmailKey(scope, email)] = memoryOTPEntry{
 		code:      code,
 		expiresAt: expiresAt,
@@ -427,22 +588,28 @@ func (s *MemoryPortalStore) SaveOTP(_ context.Context, scope, email, code string
 func (s *MemoryPortalStore) ConsumeOTP(_ context.Context, scope, email, code string, now time.Time) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureInitLocked()
+	s.maybeSweepLocked(now)
 	k := portalScopeEmailKey(scope, email)
 	entry, ok := s.otps[k]
-	if !ok || entry.used || !entry.expiresAt.After(now) {
+	if !ok {
+		return false, nil
+	}
+	if entry.used || !entry.expiresAt.After(now) {
+		delete(s.otps, k)
 		return false, nil
 	}
 	if subtle.ConstantTimeCompare([]byte(entry.code), []byte(code)) != 1 {
 		return false, nil
 	}
-	entry.used = true
-	s.otps[k] = entry
+	delete(s.otps, k)
 	return true, nil
 }
 
 func (s *MemoryPortalStore) PurgePendingOTPs(_ context.Context, scope, email string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureInitLocked()
 	k := portalScopeEmailKey(scope, email)
 	if entry, ok := s.otps[k]; ok && !entry.used {
 		delete(s.otps, k)
@@ -453,6 +620,8 @@ func (s *MemoryPortalStore) PurgePendingOTPs(_ context.Context, scope, email str
 func (s *MemoryPortalStore) SaveSession(_ context.Context, scope, email, hashedCode string, expiresAt time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureInitLocked()
+	s.maybeSweepLocked(s.nowFunc().UTC())
 	s.sessions[scope+"\x00"+hashedCode] = memorySessionEntry{
 		email:     strings.ToLower(strings.TrimSpace(email)),
 		expiresAt: expiresAt,
@@ -463,10 +632,19 @@ func (s *MemoryPortalStore) SaveSession(_ context.Context, scope, email, hashedC
 func (s *MemoryPortalStore) LookupSession(_ context.Context, scope string, candidates []string, now time.Time) (string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureInitLocked()
+	s.maybeSweepLocked(now)
 	for _, c := range candidates {
-		if entry, ok := s.sessions[scope+"\x00"+c]; ok && entry.expiresAt.After(now) {
-			return entry.email, true, nil
+		key := scope + "\x00" + c
+		entry, ok := s.sessions[key]
+		if !ok {
+			continue
 		}
+		if !entry.expiresAt.After(now) {
+			delete(s.sessions, key)
+			continue
+		}
+		return entry.email, true, nil
 	}
 	return "", false, nil
 }
@@ -474,6 +652,7 @@ func (s *MemoryPortalStore) LookupSession(_ context.Context, scope string, candi
 func (s *MemoryPortalStore) RevokeSession(_ context.Context, scope string, candidates []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureInitLocked()
 	for _, c := range candidates {
 		delete(s.sessions, scope+"\x00"+c)
 	}
@@ -505,9 +684,15 @@ type PortalManager struct {
 
 // NewPortalManager constructs a PortalManager with safe security defaults.
 func NewPortalManager(cfg PortalConfig) *PortalManager {
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	store := cfg.Store
 	if store == nil {
-		store = NewMemoryPortalStore()
+		ms := NewMemoryPortalStore()
+		ms.SetClock(nowFn)
+		store = ms
 	}
 	otpTTL := cfg.OTPTTL
 	if otpTTL <= 0 {
@@ -532,10 +717,6 @@ func NewPortalManager(cfg PortalConfig) *PortalManager {
 	reqWin := cfg.RequestWindow
 	if reqWin <= 0 {
 		reqWin = DefaultPortalRequestWindow
-	}
-	nowFn := cfg.Now
-	if nowFn == nil {
-		nowFn = time.Now
 	}
 
 	lim := NewSlidingWindowLimiter(reqLim, reqWin)

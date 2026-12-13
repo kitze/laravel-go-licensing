@@ -88,8 +88,7 @@ func ExtendTrial(currentEndsAt *time.Time, days int, now time.Time) time.Time {
 }
 
 var (
-	machineSuffixRe     = regexp.MustCompile(`(?i)\.(?:local|lan|home)$`)
-	isoDateOnlyPrefixRe = regexp.MustCompile(`^(\d{4})-(\d{2})-(\d{2})`)
+	machineSuffixRe = regexp.MustCompile(`(?i)\.(?:local|lan|home)$`)
 )
 
 // TrialEndingTargetDate returns today (UTC) + leadDays formatted as YYYY-MM-DD.
@@ -114,16 +113,14 @@ func TrialWinbackTargetDates(now time.Time, windowDays int) []string {
 	return dates
 }
 
-// DaysUntilUTCDate returns non-negative whole days from today (UTC) until isoDate (YYYY-MM-DD).
+// DaysUntilUTCDate returns non-negative whole days from today (UTC) until isoDate
+// (YYYY-MM-DD or a supported timestamp layout accepted by ParseFlexibleDate).
 func DaysUntilUTCDate(isoDate string, now time.Time) int {
-	m := isoDateOnlyPrefixRe.FindStringSubmatch(strings.TrimSpace(isoDate))
-	if len(m) != 4 {
+	parsed, ok := ParseFlexibleDate(isoDate)
+	if !ok {
 		return 0
 	}
-	target, err := time.Parse("2006-01-02", m[1]+"-"+m[2]+"-"+m[3])
-	if err != nil {
-		return 0
-	}
+	target := time.Date(parsed.UTC().Year(), parsed.UTC().Month(), parsed.UTC().Day(), 0, 0, 0, 0, time.UTC)
 	today := time.Date(now.UTC().Year(), now.UTC().Month(), now.UTC().Day(), 0, 0, 0, 0, time.UTC)
 	days := int(math.Round(target.Sub(today).Hours() / 24.0))
 	if days < 0 {
@@ -132,17 +129,13 @@ func DaysUntilUTCDate(isoDate string, now time.Time) int {
 	return days
 }
 
-// FormatDisplayDate formats YYYY-MM-DD as "December 11, 2026".
+// FormatDisplayDate formats YYYY-MM-DD (or a supported timestamp layout) as "December 11, 2026".
 func FormatDisplayDate(isoDate string) string {
-	m := isoDateOnlyPrefixRe.FindStringSubmatch(strings.TrimSpace(isoDate))
-	if len(m) != 4 {
+	parsed, ok := ParseFlexibleDate(isoDate)
+	if !ok {
 		return isoDate
 	}
-	t, err := time.Parse("2006-01-02", m[1]+"-"+m[2]+"-"+m[3])
-	if err != nil {
-		return isoDate
-	}
-	return t.UTC().Format("January 2, 2006")
+	return parsed.UTC().Format("January 2, 2006")
 }
 
 // CleanMachineLabel strips trailing .local/.lan/.home suffixes and rejects "localhost".
