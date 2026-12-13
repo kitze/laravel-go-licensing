@@ -149,13 +149,12 @@ func toISODate(raw *string) *string {
 }
 
 func runningSubscriptionState(status string) string {
+	status = strings.ToLower(strings.TrimSpace(status))
 	switch status {
-	case "past_due":
-		return "past_due"
-	case "trialing":
-		return "trialing"
+	case "active", "past_due", "trialing":
+		return status
 	default:
-		return "active"
+		return "unknown"
 	}
 }
 
@@ -204,9 +203,10 @@ func StateForSubscription(sub *BillingSubscription) SubscriptionState {
 	if sub == nil {
 		return SubscriptionState{State: "none"}
 	}
+	status := strings.ToLower(strings.TrimSpace(sub.Status))
 	paidThroughCancel := toISODate(sub.CancellationEffectiveDate)
 	if strings.EqualFold(sub.BillingProvider, "Polar") {
-		cancelled := sub.Status == "canceled" || (sub.CancellationEffectiveDate != nil && *sub.CancellationEffectiveDate != "")
+		cancelled := status == "canceled" || (sub.CancellationEffectiveDate != nil && *sub.CancellationEffectiveDate != "")
 		if cancelled {
 			pt := paidThroughCancel
 			if pt == nil {
@@ -215,14 +215,14 @@ func StateForSubscription(sub *BillingSubscription) SubscriptionState {
 			return SubscriptionState{State: "deleted", PaidThrough: pt}
 		}
 		return SubscriptionState{
-			State:       runningSubscriptionState(sub.Status),
+			State:       runningSubscriptionState(status),
 			PaidThrough: toISODate(sub.NextBillDate),
 		}
 	}
-	if sub.Status == "deleted" {
+	if status == "deleted" {
 		return SubscriptionState{State: "deleted", PaidThrough: paidThroughCancel}
 	}
-	if (sub.PausedAt != nil && *sub.PausedAt != "") || sub.Status == "paused" {
+	if (sub.PausedAt != nil && *sub.PausedAt != "") || status == "paused" {
 		return SubscriptionState{
 			State:        "paused",
 			PaidThrough:  toISODate(sub.PausedFrom),
@@ -230,7 +230,7 @@ func StateForSubscription(sub *BillingSubscription) SubscriptionState {
 		}
 	}
 	return SubscriptionState{
-		State:       runningSubscriptionState(sub.Status),
+		State:       runningSubscriptionState(status),
 		PaidThrough: toISODate(sub.NextBillDate),
 	}
 }

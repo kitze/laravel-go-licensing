@@ -225,36 +225,74 @@ type InternalStore interface {
 // MemoryInternalStore is a thread-safe in-memory InternalStore suitable for tests
 // and single-node deployments.
 type MemoryInternalStore struct {
-	mu          sync.Mutex
-	licenses    map[string]InternalLicense // key: appID + "\x00" + normalizedKey
-	activations map[string][]InternalActivation
-	nextID      int64
+	mu              sync.Mutex
+	licenses        map[string]InternalLicense // key: appID + "\x00" + normalizedKey
+	licenseKeysByID map[string]string          // license ID -> composite key
+	activations     map[string][]InternalActivation
+	nextID          int64
 }
 
 // NewMemoryInternalStore creates an empty in-memory InternalStore.
 func NewMemoryInternalStore() *MemoryInternalStore {
 	return &MemoryInternalStore{
-		licenses:    make(map[string]InternalLicense),
-		activations: make(map[string][]InternalActivation),
+		licenses:        make(map[string]InternalLicense),
+		licenseKeysByID: make(map[string]string),
+		activations:     make(map[string][]InternalActivation),
 	}
+}
+
+func cloneInternalLicenseExpiry(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
 }
 
 // PutLicense inserts or updates a license in the memory store.
 func (s *MemoryInternalStore) PutLicense(lic InternalLicense) {
+	lic.Key = NormalizeLicenseKey(lic.Key)
+	compositeKey := lic.AppID + "\x00" + lic.Key
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if lic.ID == "" {
-		s.nextID++
-		lic.ID = fmt.Sprintf("lic_%d", s.nextID)
+
+	if s.licenses == nil {
+		s.licenses = make(map[string]InternalLicense)
 	}
+	if s.licenseKeysByID == nil {
+		s.licenseKeysByID = make(map[string]string)
+		for key, existing := range s.licenses {
+			s.licenseKeysByID[existing.ID] = key
+		}
+	}
+	if s.activations == nil {
+		s.activations = make(map[string][]InternalActivation)
+	}
+
+	if old, ok := s.licenses[compositeKey]; ok {
+		// License identity is stable across updates so existing activations stay attached.
+		lic.ID = old.ID
+	} else if _, taken := s.licenseKeysByID[lic.ID]; lic.ID == "" || taken {
+		// Explicit and auto-generated IDs must never collide and share activation slices.
+		for {
+			s.nextID++
+			lic.ID = fmt.Sprintf("lic_%d", s.nextID)
+			if _, exists := s.licenseKeysByID[lic.ID]; !exists {
+				break
+			}
+		}
+	}
+
 	if lic.Status == "" {
 		lic.Status = StatusActive
 	}
 	if lic.MaxActivations <= 0 {
 		lic.MaxActivations = DefaultMaxActivationsPerUser
 	}
-	lic.Key = NormalizeLicenseKey(lic.Key)
-	s.licenses[lic.AppID+"\x00"+lic.Key] = lic
+	lic.ExpiresAt = cloneInternalLicenseExpiry(lic.ExpiresAt)
+	s.licenses[compositeKey] = lic
+	s.licenseKeysByID[lic.ID] = compositeKey
 }
 
 func (s *MemoryInternalStore) FindLicense(_ context.Context, appID, key string) (*InternalLicense, error) {
@@ -264,8 +302,8 @@ func (s *MemoryInternalStore) FindLicense(_ context.Context, appID, key string) 
 	if !ok {
 		return nil, nil
 	}
-	cp := lic
-	return &cp, nil
+	lic.ExpiresAt = cloneInternalLicenseExpiry(lic.ExpiresAt)
+	return &lic, nil
 }
 
 func (s *MemoryInternalStore) ListActiveActivations(_ context.Context, licenseID string) ([]InternalActivation, error) {
@@ -286,19 +324,24 @@ func (s *MemoryInternalStore) ActivateDevice(_ context.Context, licenseID string
 
 	list := s.activations[licenseID]
 	activeCount := 0
+	activeIdx := -1
 	existingIdx := -1
 	for i := range list {
 		if list[i].DeactivatedAt == nil {
 			activeCount++
-			if list[i].DeviceID == act.DeviceID {
-				list[i].DeviceName = act.DeviceName
-				list[i].LastSeenAt = now
-				s.activations[licenseID] = list
-				return list[i].ID, true, activeCount, false, nil
+			if activeIdx < 0 && list[i].DeviceID == act.DeviceID {
+				activeIdx = i
 			}
 		} else if list[i].DeviceID == act.DeviceID {
 			existingIdx = i
 		}
+	}
+
+	if activeIdx >= 0 {
+		list[activeIdx].DeviceName = act.DeviceName
+		list[activeIdx].LastSeenAt = now
+		s.activations[licenseID] = list
+		return list[activeIdx].ID, true, activeCount, false, nil
 	}
 
 	if activeCount >= maxActivations {
@@ -449,6 +492,7 @@ func (p *InternalProvider) Validate(ctx context.Context, req ValidateRequest) (L
 	}
 	used := len(active)
 	maxAct := lic.MaxActivations
+	deviceID := strings.TrimSpace(req.DeviceID)
 
 	var matched *InternalActivation
 	for i := range active {
@@ -456,7 +500,7 @@ func (p *InternalProvider) Validate(ctx context.Context, req ValidateRequest) (L
 			matched = &active[i]
 			break
 		}
-		if req.ActivationID == "" && req.DeviceID != "" && active[i].DeviceID == req.DeviceID {
+		if req.ActivationID == "" && deviceID != "" && active[i].DeviceID == deviceID {
 			matched = &active[i]
 			break
 		}
@@ -471,7 +515,7 @@ func (p *InternalProvider) Validate(ctx context.Context, req ValidateRequest) (L
 			Message:         "This device is not activated for this license",
 		}, nil
 	}
-	if req.DeviceID != "" && matched.DeviceID != req.DeviceID {
+	if deviceID != "" && matched.DeviceID != deviceID {
 		return LicenseResult{
 			Valid:           false,
 			Status:          lic.Status,
